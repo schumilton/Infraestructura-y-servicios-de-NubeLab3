@@ -1,0 +1,26 @@
+Infraestructuras y Servicios Cloud · Práctica 3 · Curso 2026/2027
+
+El directorio paquetes contiene un ZIP independiente para cada función.
+Utilizad el ZIP correspondiente como código de la función en AWS Lambda.
+El directorio codigo contiene las mismas fuentes en Python para consultarlas.
+No es necesario editar el código ni instalar paquetes en el laboratorio.
+
+Entorno de ejecución     Python 3.12
+Controlador              lambda_function.lambda_handler
+
+Variables de entorno
+
+Recibir       QUEUE_URL              URL de la cola estándar SQS.
+Procesar      TOPIC_ARN              ARN del tema estándar SNS.
+              CLASSIFIER_FUNCTION    Solo si la función Clasificar tiene otro
+                                     nombre, indicad su nombre o ARN.
+Clasificar    API_BASE_URL           URL base privada de la API de la práctica 1
+                                     con protocolo y puerto, sin /predict.
+                                     Para el modo simulado, escribid SIMULADO.
+
+El campo image_id admite un entero o un identificador de hasta 128 caracteres
+con letras ASCII, números, guiones y guiones bajos. El modo simulado devuelve
+la etiqueta «gato». En el modo EC2, utilizad una imagen ya registrada.
+
+Las variables son parámetros de configuración. No incluyáis credenciales en
+el código ni en las capturas de la memoria.
