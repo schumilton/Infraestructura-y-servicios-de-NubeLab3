@@ -12,6 +12,10 @@ AWS image classification labs (Practice 1 and Practice 3): synchronous FastAPI +
 - [Lab 3 — Deployment Guide (English)](DEPLOYMENT_GUIDE_P3.md)
 - [Práctica 3 — Guía de despliegue (Español)](GUIA_DESPLIEGUE_P3.md)
 
+## Architecture & Defense Guides / Guías de arquitectura y defensa
+- [Full Architecture & Defense Guide (English)](ARCHITECTURE_AND_DEFENSE_GUIDE.md)
+- [Guía completa de arquitectura y defensa (Español)](GUIA_ARQUITECTURA_Y_DEFENSA.md)
+
 ## Repository Contents
 
 - [Lab-1/](Lab-1/) — Practice 1 material (`practica_1.pdf`, FastAPI + MobileNetV2 ONNX API, `init-db.sql`) and deployment guides
