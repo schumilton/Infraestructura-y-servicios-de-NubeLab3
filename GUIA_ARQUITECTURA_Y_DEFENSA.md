@@ -192,11 +192,15 @@ Para cada tecnología se detalla: **(a) qué es**, **(b) cuál es su rol y confi
 
 #### Amazon VPC (Virtual Private Cloud) y consistencia de región
 - **(a) Qué es:** Red virtual lógicamente aislada dentro de AWS donde se despliegan recursos como EC2, RDS y (opcionalmente) ENIs de Lambda, con control total sobre subredes, tablas de enrutamiento y cortafuegos.
-- **(b) Rol y configuración en el proyecto:** Tanto `ec2-image-classifier`, `db-image-classifier` como (en modo `EC2`) la Lambda `Clasificar` residen en la **misma VPC y la misma región de AWS**.
+- **(b) Rol y configuración en el proyecto:** Desplegamos una **VPC propia llamada `vpc-image-classifier` (`10.0.0.0/16`)** con **Enable DNS hostnames** y **Enable DNS resolution** activados (obligatorio para resolver el endpoint privado de RDS), compartida por `ec2-image-classifier`, `db-image-classifier` y (en modo `EC2`) la Lambda `Clasificar`:
+  - **`subnet-public-1` (`10.0.1.0/24`, AZ `a`):** aloja la EC2 (`Auto-assign public IPv4`). Asociada a **`rtb-public`** (`10.0.0.0/16 → local` y `0.0.0.0/0 → igw-image-classifier`).
+  - **`subnet-private-1` (`10.0.10.0/24`, AZ `a`) y `subnet-private-2` (`10.0.11.0/24`, AZ `b`):** subredes aisladas agrupadas en **`db-subnet-group-private`** (2 AZs, obligatorio para RDS) y usadas también por las ENIs de `Clasificar`. Asociadas a **`rtb-private`** (**solo** `10.0.0.0/16 → local`, sin ruta `0.0.0.0/0`).
+  - **`igw-image-classifier`:** Internet Gateway adjuntado a `vpc-image-classifier` para dar conectividad entrante/saliente a la EC2 en `subnet-public-1`.
+  - **Sin NAT Gateway (ahorro ~32 $/mes):** EC2 sale por el IGW directamente, RDS no necesita Internet y `Clasificar` solo habla con la IP privada de EC2 (`10.0.1.x:8000`) por la ruta `local`. *(Opcional y gratuito: un **S3 Gateway VPC Endpoint** en `rtb-public` mantiene el tráfico EC2 → S3 dentro de la red troncal de AWS.)*
   - **Detalle crítico verificado en el código:** En `app/config.py`, `AWS_REGION` tiene valor por defecto **`eu-west-1`**. Si despliegas en `us-east-1` (habitual en AWS Academy) sin exportar explícitamente `AWS_REGION=us-east-1`, `boto3` en la EC2 apuntará a una región equivocada al acceder a S3.
 
 #### Estrategia de conexión VPC para las funciones Lambda (punto clave de defensa)
-- **SOLO `Clasificar` se conecta a la VPC** (en modo `EC2`). AWS le asigna interfaces de red virtuales (**Hyperplane ENIs**) en las subredes elegidas para alcanzar la **IP privada** de la instancia EC2. `Clasificar` **no utiliza `boto3`** ni llama a ningún servicio público de AWS; solo hace HTTP directo hacia EC2.
+- **SOLO `Clasificar` se conecta a la VPC** (en modo `EC2`), en `subnet-private-1` y `subnet-private-2`. AWS le asigna interfaces de red virtuales (**Hyperplane ENIs**) en las subredes elegidas para alcanzar la **IP privada** (`10.0.1.x`) de la instancia EC2. `Clasificar` **no utiliza `boto3`** ni llama a ningún servicio público de AWS; solo hace HTTP directo hacia EC2.
 - **`Recibir` y `Procesar` DEBEN permanecer fuera de la VPC (*VPC: None*).** ¿Por qué? Porque necesitan invocar endpoints públicos de AWS (`sqs:SendMessage`, `lambda:InvokeFunction`, `sns:Publish`). Si se colocan dentro de una VPC sin salida por **NAT Gateway** ni **VPC Interface Endpoints** (PrivateLink), las llamadas de `boto3` quedan bloqueadas y terminan en *timeout*. Además, dejarlas fuera evita costes de NAT Gateway y mantiene la latencia de arranque mínima.
 
 #### Security Groups (cortafuegos virtuales con estado / *stateful*) y encadenamiento
@@ -223,26 +227,28 @@ flowchart TB
         PROC_N["Lambda: Procesar"]
     end
 
-    subgraph VPC_N["Amazon VPC (Region compartida)"]
-        subgraph SUB_PUB["Subred Publica"]
+    subgraph VPC_N["vpc-image-classifier (10.0.0.0/16, DNS enabled)"]
+        IGW_N["Internet Gateway (igw-image-classifier)"]
+        subgraph SUB_PUB["subnet-public-1 (AZ a, 10.0.1.0/24, rtb-public: 0.0.0.0/0 -> IGW)"]
             EC2_N["EC2: ec2-image-classifier (SG: sg-ec2-api, IP Pub + IP Priv)"]
         end
-        subgraph SUB_PRIV["Subredes Privadas / VPC"]
+        subgraph SUB_PRIV["subnet-private-1 (AZ a, 10.0.10.0/24) y subnet-private-2 (AZ b, 10.0.11.0/24, rtb-private: solo local)"]
             CLAS_N["Lambda: Clasificar (Hyperplane ENI, SG: sg-lambda-clasificar)"]
-            RDS_N["RDS PostgreSQL: db-image-classifier (Public access: No, SG: sg-rds-postgres)"]
+            RDS_N["RDS PostgreSQL: db-image-classifier (db-subnet-group-private, Public access: No, SG: sg-rds-postgres)"]
         end
     end
 
     EXT -->|"HTTPS 443"| APIGW_N
-    EXT -.->|"TCP 22 (My IP) / TCP 8000 (Lab 1)"| EC2_N
+    EXT -.->|"TCP 22 (My IP) / TCP 8000 (Lab 1)"| IGW_N
+    IGW_N --> EC2_N
     APIGW_N --> REC_N
     REC_N -->|"boto3 HTTPS (sqs:SendMessage)"| AWS_PUB
     AWS_PUB -->|"Event Source Mapping"| PROC_N
     PROC_N -->|"boto3 HTTPS (lambda:Invoke / sns:Publish)"| AWS_PUB
     AWS_PUB -->|"Invoca"| CLAS_N
-    CLAS_N -->|"HTTP TCP 8000 (permitido por sg-lambda-clasificar)"| EC2_N
-    EC2_N -->|"TCP 5432 TLS (permitido SOLO por sg-ec2-api)"| RDS_N
-    EC2_N -->|"boto3 HTTPS (s3:PutObject / s3:GetObject)"| AWS_PUB
+    CLAS_N -->|"HTTP TCP 8000 (permitido por sg-lambda-clasificar, ruta local)"| EC2_N
+    EC2_N -->|"TCP 5432 TLS (permitido SOLO por sg-ec2-api, ruta local)"| RDS_N
+    EC2_N -->|"boto3 HTTPS (s3:PutObject / s3:GetObject, via IGW)"| AWS_PUB
 ```
 
 #### AWS IAM (Identity & Access Management) y credenciales temporales STS

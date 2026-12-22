@@ -114,14 +114,25 @@ Open the **AWS Lambda** console → **Functions**. It is recommended to create t
    - Value:
      - EC2 mode: `http://<EC2_PRIVATE_IP>:<PORT>` (for example `http://10.0.1.45:8000`, **with protocol and port, WITHOUT `/predict` and WITHOUT a trailing slash**).
      - Simulated mode: `SIMULADO`.
-7. **VPC configuration (ONLY if using EC2 mode; if using `SIMULADO`, skip this step):**
+7. **VPC and dedicated Security Group configuration (ONLY if using EC2 mode; if using `SIMULADO`, skip this step):**
    - **IMPORTANT:** Attach **only** the `Clasificar` function to the VPC (never `Recibir` or `Procesar`, since `Recibir` and `Procesar` need access to the SQS/Lambda/SNS endpoints and `Clasificar` does not use `boto3`).
-   - In `Clasificar` → **Configuration → VPC → Edit**:
-     - Select the **same VPC** where your Practice 1 EC2 instance is located.
-     - Select the appropriate **subnets** (preferably private subnets or the VPC's subnets).
-     - Select or create a **Security Group** for `Clasificar` (e.g. `sg-lambda-clasificar`) that allows outbound traffic to your EC2 API port (or All traffic).
-   - Go to **EC2 → Security Groups** for your Practice 1 EC2 instance's Security Group → **Inbound rules**:
-     - Add a **Custom TCP** rule with the **API port** (e.g. `8000` or `5000`) whose **Source** is the Security Group of `Clasificar` (`sg-lambda-clasificar`).
+   - **7.1. Create a dedicated Security Group `sg-lambda-clasificar` (do NOT reuse Lab 1 Security Groups):**
+     1. Open **VPC → Security Groups → Create security group**.
+     2. **Security group name**: **`sg-lambda-clasificar`**.
+     3. **Description**: `HTTP egress from Lambda Clasificar to EC2 API`.
+     4. **VPC**: select **`vpc-image-classifier`** (the same VPC from Practice 1).
+     5. **Inbound rules**: leave **empty** *(Lambda does not accept direct inbound TCP connections)*.
+     6. **Outbound rules**: leave default `All traffic` (`0.0.0.0/0`), or restrict strictly to **Custom TCP `8000`** targeting **`sg-ec2-api`**.
+     7. Click **Create security group**.
+     > **Why NOT reuse `sg-ec2-api` or `sg-rds-postgres`?** Assigning `sg-ec2-api` to `Clasificar` would automatically grant the Lambda network access to **RDS port `5432`** (because `sg-rds-postgres` trusts `sg-ec2-api`), violating least privilege. Reusing `sg-rds-postgres` would mix compute and database layers. A dedicated SG preserves strict 3-tier isolation: `sg-lambda-clasificar` — *(TCP `8000` only)* → `sg-ec2-api` — *(TCP `5432` only)* → `sg-rds-postgres`.
+   - **7.2. Attach `Clasificar` to the VPC:**
+     - In `Clasificar` → **Configuration → VPC → Edit**:
+       - **VPC**: select **`vpc-image-classifier`** (the same VPC hosting your Practice 1 EC2 and RDS).
+       - **Subnets**: select the private subnets **`subnet-private-1`** and **`subnet-private-2`** *(no NAT Gateway is needed because `Clasificar` only reaches EC2's private IP over the `local` route)*.
+       - **Security groups**: select **`sg-lambda-clasificar`**.
+   - **7.3. Allow traffic in `sg-ec2-api`:**
+     - Go to **EC2 → Security Groups** → select **`sg-ec2-api`** → **Inbound rules** → **Edit inbound rules**:
+       - Add a **Custom TCP** rule on port **`8000`** (or your API port) whose **Source** is **`sg-lambda-clasificar`**.
    - Verify on your EC2 instance that the Practice 1 API is running, listening on `0.0.0.0:<PORT>` (not just `127.0.0.1`), and has at least one registered image whose `image_id` you know.
 
 ### 6.2. Function 2: `Procesar`

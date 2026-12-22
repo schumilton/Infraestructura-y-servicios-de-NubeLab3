@@ -114,14 +114,25 @@ Abre la consola de **AWS Lambda** → **Functions** (*Funciones*). Es recomendab
    - Value:
      - Modo EC2: `http://<IP_PRIVADA_EC2>:<PUERTO>` (por ejemplo `http://10.0.1.45:8000`, **con protocolo y puerto, SIN `/predict` y SIN barra final**).
      - Modo simulado: `SIMULADO`.
-7. **Configuración de VPC (SOLO si usas modo EC2; si usas `SIMULADO`, salta este punto):**
+7. **Configuración de VPC y Security Group dedicado (SOLO si usas modo EC2; si usas `SIMULADO`, salta este punto):**
    - **IMPORTANTE:** Adjunta a la VPC **únicamente** la función `Clasificar` (nunca `Recibir` ni `Procesar`, ya que `Recibir` y `Procesar` necesitan acceso a los endpoints de SQS/Lambda/SNS y `Clasificar` no usa `boto3`).
-   - En `Clasificar` → **Configuration → VPC → Edit**:
-     - Selecciona la **misma VPC** donde está tu instancia EC2 de la Práctica 1.
-     - Selecciona las **subredes** correspondientes (preferiblemente privadas o las de la VPC).
-     - Selecciona o crea un **Security Group** para `Clasificar` (ej. `sg-lambda-clasificar`) que permita tráfico saliente (*Outbound*) al puerto de tu API EC2 (o All traffic).
-   - Ve a **EC2 → Security Groups** del Security Group de tu instancia EC2 de la Práctica 1 → **Inbound rules** (*Reglas de entrada*):
-     - Añade una regla **Custom TCP** con el **puerto de la API** (ej. `8000` o `5000`) cuyo origen (*Source*) sea el Security Group de `Clasificar` (`sg-lambda-clasificar`).
+   - **7.1. Crear un Security Group dedicado `sg-lambda-clasificar` (NO reutilices los de la Práctica 1):**
+     1. Abre **VPC → Security Groups → Create security group**.
+     2. **Security group name**: **`sg-lambda-clasificar`**.
+     3. **Description**: `Salida HTTP desde Lambda Clasificar hacia la API en EC2`.
+     4. **VPC**: selecciona **`vpc-image-classifier`** (la misma VPC de la Práctica 1).
+     5. **Inbound rules** (*Reglas de entrada*): déjalas **vacías** *(Lambda no recibe conexiones TCP entrantes directas)*.
+     6. **Outbound rules** (*Reglas de salida*): deja `All traffic` (`0.0.0.0/0`) por defecto, o restringe a **Custom TCP `8000`** con destino **`sg-ec2-api`**.
+     7. Pulsa **Create security group**.
+     > **¿Por qué NO reutilizar `sg-ec2-api` ni `sg-rds-postgres`?** Si asignaras `sg-ec2-api` a `Clasificar`, la Lambda heredaría automáticamente acceso de red al puerto **`5432` de RDS** (porque `sg-rds-postgres` confía en `sg-ec2-api`), rompiendo el principio de mínimo privilegio. Y reutilizar `sg-rds-postgres` mezclaría capa de cómputo y base de datos. Con un SG propio mantienes aislamiento estricto en 3 capas: `sg-lambda-clasificar` — *(solo TCP `8000`)* → `sg-ec2-api` — *(solo TCP `5432`)* → `sg-rds-postgres`.
+   - **7.2. Adjuntar `Clasificar` a la VPC:**
+     - En `Clasificar` → **Configuration → VPC → Edit**:
+       - **VPC**: selecciona **`vpc-image-classifier`** (la misma VPC donde está tu EC2 y RDS de la Práctica 1).
+       - **Subnets**: selecciona las subredes privadas **`subnet-private-1`** y **`subnet-private-2`** *(no hace falta NAT Gateway porque `Clasificar` solo accede a la IP privada de la EC2 mediante la ruta `local`)*.
+       - **Security groups**: selecciona **`sg-lambda-clasificar`**.
+   - **7.3. Autorizar el tráfico en `sg-ec2-api`:**
+     - Ve a **EC2 → Security Groups** → selecciona **`sg-ec2-api`** → **Inbound rules** (*Reglas de entrada*) → **Edit inbound rules**:
+       - Añade una regla **Custom TCP** con el puerto **`8000`** (o el puerto de tu API) cuyo origen (*Source*) sea **`sg-lambda-clasificar`**.
    - Verifica en tu instancia EC2 que la API de la Práctica 1 está arrancada, escucha en `0.0.0.0:<PUERTO>` (no solo `127.0.0.1`) y tiene al menos una imagen registrada cuyo `image_id` conozcas.
 
 ### 6.2. Función 2: `Procesar`

@@ -10,10 +10,25 @@ This guide details all the steps you need to perform in the **AWS Console** and 
 
 ```mermaid
 flowchart LR
-    C["Client (curl / Swagger UI)"] -->|"1. HTTP (:8000)"| EC2["Amazon EC2 (FastAPI + Uvicorn + MobileNetV2 ONNX)<br/>SG: sg-ec2-api"]
-    EC2 -->|"2. Upload / download image<br/>uploads/{image_id}/{filename}"| S3["Amazon S3<br/>Private bucket"]
-    EC2 -->|"3. Metadata and predictions<br/>(PostgreSQL :5432)"| RDS["Amazon RDS PostgreSQL<br/>DB: image_classifier<br/>SG: sg-rds-postgres"]
-    EC2 -.->|"4. Metrics / logs"| CW["Amazon CloudWatch"]
+    C["Client (curl / Swagger UI)"]
+    IGW["Internet Gateway (igw-image-classifier)"]
+    S3["Amazon S3 (Private bucket)"]
+    CW["Amazon CloudWatch (Metrics and logs)"]
+
+    subgraph VPC["Custom VPC: vpc-image-classifier (10.0.0.0/16)"]
+        subgraph PUB["subnet-public-1 (AZ a, 10.0.1.0/24, rtb-public)"]
+            EC2["Amazon EC2 (ec2-image-classifier, FastAPI + Uvicorn + MobileNetV2 ONNX, SG: sg-ec2-api)"]
+        end
+        subgraph PRIV["db-subnet-group-private: subnet-private-1 (AZ a, 10.0.10.0/24) and subnet-private-2 (AZ b, 10.0.11.0/24, rtb-private)"]
+            RDS["Amazon RDS PostgreSQL (db-image-classifier, DB: image_classifier, SG: sg-rds-postgres)"]
+        end
+    end
+
+    C -->|"1. HTTP (TCP 8000)"| IGW
+    IGW -->|"rtb-public: 0.0.0.0/0 -> IGW"| EC2
+    EC2 -->|"2. Upload / download image (uploads/image_id/filename)"| S3
+    EC2 -->|"3. Metadata and predictions (TCP 5432, local)"| RDS
+    EC2 -.->|"4. Metrics / logs"| CW
     RDS -.->|"4. Metrics"| CW
 ```
 
@@ -32,8 +47,8 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Amazon S3** | `p1-imagenes-clasificador-<your-id>` | Stores uploaded original images under `uploads/{image_id}/{filename}`. | *Block all public access* enabled. Accessed from EC2 via an IAM role. |
 | **Amazon RDS** | `db-image-classifier` (PostgreSQL) | Stores the `images` and `predictions` tables in the `image_classifier` database. | **Public access: No**. Security Group `sg-rds-postgres` allows TCP `5432` only from `sg-ec2-api`. |
-| **Amazon EC2** | `ec2-image-classifier` (Linux) | Runs FastAPI + Uvicorn on port `8000` and CPU ONNX inference. | Same VPC as RDS, with a public IP and Security Group `sg-ec2-api` (ports `22` and `8000`). IAM role for S3. |
-| **VPC & Security Groups** | `sg-ec2-api` and `sg-rds-postgres` | Isolate the database and control traffic to the API and SSH. | Minimal inbound rules; internal EC2 → RDS communication over the private network. |
+| **Amazon EC2** | `ec2-image-classifier` (Linux) | Runs FastAPI + Uvicorn on port `8000` and CPU ONNX inference. | In `subnet-public-1` of `vpc-image-classifier`, with a public IP and Security Group `sg-ec2-api` (ports `22` and `8000`). IAM role for S3. |
+| **Custom VPC & Networking** | `vpc-image-classifier` (`10.0.0.0/16`), `subnet-public-1` (`10.0.1.0/24`), `subnet-private-1` (`10.0.10.0/24`), `subnet-private-2` (`10.0.11.0/24`), `igw-image-classifier`, `rtb-public`, `rtb-private`, `db-subnet-group-private`, `sg-ec2-api`, `sg-rds-postgres` | Isolate the database in private subnets with no internet route and expose only EC2 via the Internet Gateway (no NAT Gateway). | DNS hostnames/resolution enabled; `rtb-public` routes `0.0.0.0/0` to IGW; `rtb-private` has only the `local` route; internal EC2 → RDS communication. |
 | **Amazon CloudWatch** | EC2/RDS metrics (and optional logs) | Monitors CPU, network, DB connections, and service health. | Automatic AWS metrics; app logs via `journalctl` (or CloudWatch Agent). |
 
 ---
@@ -68,30 +83,91 @@ chmod 400 your-key.pem
 
 ---
 
-## 5. Step 2 — Create the Security Groups and Amazon RDS PostgreSQL database
+## 5. Step 2 — Create the custom VPC, public/private subnets, Internet Gateway, and route tables
 
-### 5.1. Create the EC2 Security Group (`sg-ec2-api`)
+Instead of relying on the *Default VPC*, we build a dedicated custom VPC named **`vpc-image-classifier` (`10.0.0.0/16`)** with **1 public subnet** (for EC2) and **2 private subnets across 2 Availability Zones** (required by the RDS *DB Subnet Group* and also ideal for the `Clasificar` Lambda in Practice 3).
+
+> **Key cost decision (no NAT Gateway):** We create **NO** *NAT Gateway* (~$32/month).
+> - `ec2-image-classifier` sits in `subnet-public-1` with a public IPv4 address and reaches the internet (`apt`, `pip`, `S3`) directly through the **Internet Gateway (`igw-image-classifier`)**.
+> - `db-image-classifier` (RDS) sits in the private subnets (`Public access: No`) and needs zero outbound internet access.
+> - In Practice 3 (`EC2` mode), the `Clasificar` Lambda attaches to `subnet-private-1`/`subnet-private-2` and only calls EC2's private IP (`10.0.1.x:8000`) over the VPC `local` route (no `boto3` or internet calls).
+> - *(Optional & free)* You may add an **S3 Gateway VPC Endpoint** on `rtb-public` so EC2 → S3 traffic stays on the AWS private backbone at $0 extra cost.
+
+### 5.1. Target network layout
+
+| Resource | Name | CIDR / Configuration | AZ / Association |
+| :--- | :--- | :--- | :--- |
+| **VPC** | `vpc-image-classifier` | `10.0.0.0/16` — **Enable DNS hostnames** and **Enable DNS resolution** checked | Chosen region |
+| **Public subnet** | `subnet-public-1` | `10.0.1.0/24` (auto-assign public IPv4 enabled on EC2) | AZ `a` (e.g. `us-east-1a`) |
+| **Private subnet 1** | `subnet-private-1` | `10.0.10.0/24` (no public IP, no internet route) | AZ `a` (e.g. `us-east-1a`) |
+| **Private subnet 2** | `subnet-private-2` | `10.0.11.0/24` (required for RDS across 2 AZs) | AZ `b` (e.g. `us-east-1b`) |
+| **Internet Gateway** | `igw-image-classifier` | Attached to `vpc-image-classifier` | VPC |
+| **Public route table** | `rtb-public` | `10.0.0.0/16 → local` and `0.0.0.0/0 → igw-image-classifier` | Associated with `subnet-public-1` |
+| **Private route table** | `rtb-private` | **Only** `10.0.0.0/16 → local` (no `0.0.0.0/0`, no NAT) | Associated with `subnet-private-1` and `subnet-private-2` |
+
+### 5.2. Option A (recommended & fast): "VPC and more" wizard
+1. Open the **VPC** console → **Your VPCs** → **Create VPC**.
+2. Choose **VPC and more**.
+3. **Name tag auto-generation**: `image-classifier` *(or rename resources afterwards to match the table above)*.
+4. **IPv4 CIDR block**: `10.0.0.0/16`.
+5. **Number of Availability Zones (AZs)**: **`2`**.
+6. **Number of public subnets**: **`1`** *(to use `10.0.1.0/24`, `10.0.10.0/24`, and `10.0.11.0/24`, set them under *Customize subnets CIDR blocks*)*.
+7. **Number of private subnets**: **`2`**.
+8. **NAT gateways**: **`None`** *(important to avoid charges)*.
+9. **VPC endpoints**: **`None`** *(or free **`S3 Gateway`** attached to the public route table)*.
+10. **DNS options**: leave both **Enable DNS hostnames** and **Enable DNS resolution** checked *(required for RDS endpoint resolution)*.
+11. Click **Create VPC** and verify in the preview that AWS creates the VPC, **Internet Gateway**, 3 subnets, and both route tables automatically.
+
+### 5.3. Option B (manual step-by-step or verification)
+1. **VPC:** **VPC → Your VPCs → Create VPC** → *VPC only*, name `vpc-image-classifier`, CIDR `10.0.0.0/16`. Then under **Actions → Edit VPC settings**, verify **Enable DNS hostnames** and **Enable DNS resolution** are both enabled.
+2. **Subnets:** **VPC → Subnets → Create subnet** (select `vpc-image-classifier`):
+   - `subnet-public-1` in AZ `a`, CIDR `10.0.1.0/24` *(under **Edit subnet settings**, you may enable *Enable auto-assign public IPv4 address*)*.
+   - `subnet-private-1` in AZ `a`, CIDR `10.0.10.0/24`.
+   - `subnet-private-2` in AZ `b`, CIDR `10.0.11.0/24`.
+3. **Internet Gateway:** **VPC → Internet gateways → Create internet gateway** → `igw-image-classifier`. After creation, click **Actions → Attach to VPC** and choose `vpc-image-classifier`.
+4. **Public route table (`rtb-public`):** **VPC → Route tables → Create route table** → `rtb-public` in `vpc-image-classifier`.
+   - Under **Routes → Edit routes**: add destination `0.0.0.0/0` targeting *Internet Gateway* → `igw-image-classifier` and save.
+   - Under **Subnet associations → Edit subnet associations**: associate **`subnet-public-1`**.
+5. **Private route table (`rtb-private`):** **VPC → Route tables → Create route table** → `rtb-private` in `vpc-image-classifier`.
+   - Under **Routes**: confirm **only** `10.0.0.0/16 → local` exists (no `0.0.0.0/0` route).
+   - Under **Subnet associations → Edit subnet associations**: associate **`subnet-private-1`** and **`subnet-private-2`**.
+
+---
+
+## 6. Step 3 — Create the Security Groups, DB Subnet Group, and Amazon RDS PostgreSQL database
+
+### 6.1. Create the EC2 Security Group (`sg-ec2-api`)
 1. Go to **VPC** (or **EC2**) → **Security Groups** → **Create security group**.
 2. **Security group name**: `sg-ec2-api`.
 3. **Description**: `SSH access and FastAPI port 8000`.
-4. **VPC**: select the **default VPC** (or the VPC you will use throughout the lab).
+4. **VPC**: select **`vpc-image-classifier`** *(do not use the Default VPC)*.
 5. **Inbound rules**:
    - **SSH (TCP `22`)**: Source `My IP` *(recommended for SSH access)*.
    - **Custom TCP (port `8000`)**: Source `My IP` (for private testing) or `0.0.0.0/0` *(if you need access from other machines or for grading)*.
 6. **Outbound rules**: leave `All traffic` (`0.0.0.0/0`).
 7. Click **Create security group**.
 
-### 5.2. Create the RDS Security Group (`sg-rds-postgres`)
+### 6.2. Create the RDS Security Group (`sg-rds-postgres`)
 1. Go to **Security Groups** → **Create security group**.
 2. **Security group name**: `sg-rds-postgres`.
 3. **Description**: `PostgreSQL 5432 access only from sg-ec2-api`.
-4. **VPC**: the **same VPC** as `sg-ec2-api`.
+4. **VPC**: **`vpc-image-classifier`** (the same VPC as `sg-ec2-api`).
 5. **Inbound rules**:
    - **Type**: `PostgreSQL` (TCP port `5432`).
    - **Source**: choose **Custom** and select the **`sg-ec2-api`** Security Group *(do not open port `5432` to `0.0.0.0/0`)*.
 6. Click **Create security group**.
 
-### 5.3. Create the Amazon RDS PostgreSQL instance
+### 6.3. Create the private DB Subnet Group for RDS (`db-subnet-group-private`)
+1. Open the **Amazon RDS** console → **Subnet groups** → **Create DB subnet group**.
+2. **Name**: `db-subnet-group-private`.
+3. **Description**: `Private subnets across 2 AZs for RDS PostgreSQL`.
+4. **VPC**: **`vpc-image-classifier`**.
+5. **Add subnets**:
+   - **Availability Zones**: select the two AZs of your private subnets (AZ `a` and AZ `b`).
+   - **Subnets**: select **only** **`subnet-private-1`** (`10.0.10.0/24`) and **`subnet-private-2`** (`10.0.11.0/24`).
+6. Click **Create**.
+
+### 6.4. Create the Amazon RDS PostgreSQL instance
 1. Open the **Amazon RDS** console → **Databases** → **Create database**.
 2. **Creation method**: **Standard create**.
 3. **Engine options**: **PostgreSQL** (version 15 or 16 recommended).
@@ -103,7 +179,8 @@ chmod 400 your-key.pem
 6. **Instance configuration**: `db.t3.micro` or `db.t4g.micro`.
 7. **Connectivity**:
    - **Compute resource**: *Don't connect to an EC2 compute resource* (we wire it explicitly via Security Groups).
-   - **Virtual private cloud (VPC)**: the **same VPC** used by the Security Groups above.
+   - **Virtual private cloud (VPC)**: **`vpc-image-classifier`**.
+   - **DB subnet group**: **`db-subnet-group-private`**.
    - **Public access**: **No**.
    - **VPC security group (firewall)**: **Choose existing** → select **`sg-rds-postgres`** (remove `default`).
 8. **Additional configuration** *(expand this section — very important)*:
@@ -113,18 +190,18 @@ chmod 400 your-key.pem
 
 ---
 
-## 6. Step 3 — Launch the Amazon EC2 instance
+## 7. Step 4 — Launch the Amazon EC2 instance
 
 1. Open the **Amazon EC2** console → **Instances** → **Launch instances**.
 2. **Name**: `ec2-image-classifier`.
 3. **Application and OS Images (AMI)**: **Ubuntu** → **Ubuntu Server 24.04 LTS** (or `22.04 LTS`), **`64-bit (x86)`** architecture. *(If you prefer Amazon Linux 2023, note that the SSH user is `ec2-user` and the package manager is `dnf` instead of `apt`.)*
 4. **Instance type**:
    - **Recommended:** **`t3.small`** (2 vCPU, 2 GiB RAM) so installing `onnxruntime`/`numpy` and running inference will not hit memory limits.
-   - If your account only allows **`t3.micro`** or **`t2.micro`** (1 GiB RAM), it still works—just create the **2 GB swap file** shown in Step 4.
+   - If your account only allows **`t3.micro`** or **`t2.micro`** (1 GiB RAM), it still works—just create the **2 GB swap file** shown in Step 5.
 5. **Key pair (login)**: select your `.pem` key.
 6. **Network settings → Edit**:
-   - **VPC**: the **same VPC** as RDS.
-   - **Subnet**: a public subnet in that VPC.
+   - **VPC**: **`vpc-image-classifier`**.
+   - **Subnet**: **`subnet-public-1`** (`10.0.1.0/24`).
    - **Auto-assign public IP**: **Enable**.
    - **Firewall (security groups)**: **Select existing security group** → **`sg-ec2-api`**.
 7. **Configure storage**: **`20` GiB `gp3`** (the default 8 GiB can get tight after installing Python dependencies and the ONNX model).
@@ -133,13 +210,13 @@ chmod 400 your-key.pem
 9. Click **Launch instance**.
 10. Once in *Running* state, record:
     - **Public IPv4 address** (`<EC2_PUBLIC_IP>`) — for SSH and external API/Swagger testing.
-    - **Private IPv4 address** (`<EC2_PRIVATE_IP>`) — useful for internal networking and required later if connecting Practice 3 in `EC2` mode.
+    - **Private IPv4 address** (`<EC2_PRIVATE_IP>`, inside `10.0.1.0/24`) — useful for internal networking and required later if connecting Practice 3 in `EC2` mode.
 
 ---
 
-## 7. Step 4 — Connect to EC2, upload the material, and initialize PostgreSQL
+## 8. Step 5 — Connect to EC2, upload the material, and initialize PostgreSQL
 
-### 7.1. Upload the code to the EC2 instance from your local terminal
+### 8.1. Upload the code to the EC2 instance from your local terminal
 From the repository root on your machine, copy the material folder to EC2:
 
 ```bash
@@ -148,7 +225,7 @@ scp -i /path/to/your-key.pem -r \
   ubuntu@<EC2_PUBLIC_IP>:~/aws-image-classifier-material
 ```
 
-### 7.2. Connect over SSH and install system dependencies
+### 8.2. Connect over SSH and install system dependencies
 ```bash
 ssh -i /path/to/your-key.pem ubuntu@<EC2_PUBLIC_IP>
 ```
@@ -167,7 +244,7 @@ sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-### 7.3. Initialize the tables in Amazon RDS PostgreSQL
+### 8.3. Initialize the tables in Amazon RDS PostgreSQL
 Make sure `db-image-classifier` is already **Available** in RDS, then run `init-db.sql` from the EC2 instance (which has access to port `5432` via `sg-ec2-api` → `sg-rds-postgres`):
 
 ```bash
@@ -183,9 +260,9 @@ psql "host=<RDS_ENDPOINT> port=5432 dbname=image_classifier user=postgres sslmod
 
 ---
 
-## 8. Step 5 — Set up Python, environment variables, and start the API
+## 9. Step 6 — Set up Python, environment variables, and start the API
 
-### 8.1. Create the virtual environment and install dependencies
+### 9.1. Create the virtual environment and install dependencies
 ```bash
 cd ~/aws-image-classifier-material/image-classifier-api
 python3 -m venv .venv
@@ -194,7 +271,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 8.2. Quick foreground run (to validate configuration)
+### 9.2. Quick foreground run (to validate configuration)
 Export the environment variables in your current shell.
 > **PostgreSQL connection note:** `app/config.py` supports both `DATABASE_URL` and separate `POSTGRES_*` variables. Using the separate `POSTGRES_*` variables is safer if your password contains special characters (`@`, `/`, `:`, `#`), because `config.py` automatically URL-encodes it via `quote_plus`.
 
@@ -218,9 +295,9 @@ chmod +x run.sh
 ./run.sh
 ```
 
-You will see `Uvicorn running on http://0.0.0.0:8000`. Once you confirm in Step 6 that it responds properly, press `Ctrl+C` and configure it as a `systemd` service so it stays running after closing SSH.
+You will see `Uvicorn running on http://0.0.0.0:8000`. Once you confirm in Step 7 that it responds properly, press `Ctrl+C` and configure it as a `systemd` service so it stays running after closing SSH.
 
-### 8.3. Keep the API running in the background with `systemd` (recommended)
+### 9.3. Keep the API running in the background with `systemd` (recommended)
 1. Create the protected environment file:
    ```bash
    sudo tee /etc/image-classifier.env > /dev/null <<'EOF'
@@ -269,16 +346,16 @@ You will see `Uvicorn running on http://0.0.0.0:8000`. Once you confirm in Step 
 
 ---
 
-## 9. Step 6 — Verify all minimum endpoints and Swagger UI
+## 10. Step 7 — Verify all minimum endpoints and Swagger UI
 
 You can run these commands from your local machine against `<EC2_PUBLIC_IP>` (replace `imagen.jpg` with a real JPEG/PNG image).
 
-### 9.1. Interactive Swagger / OpenAPI documentation
+### 10.1. Interactive Swagger / OpenAPI documentation
 Open in your browser:
 - Swagger UI: `http://<EC2_PUBLIC_IP>:8000/docs`
 - OpenAPI specification: `http://<EC2_PUBLIC_IP>:8000/openapi.json` *(also provided in `swagger/openapi.yaml`)*
 
-### 9.2. Testing every minimum endpoint
+### 10.2. Testing every minimum endpoint
 1. **`GET /health` — API status and RDS/S3 connectivity:**
    ```bash
    curl -i "http://<EC2_PUBLIC_IP>:8000/health"
@@ -316,7 +393,7 @@ Open in your browser:
    curl -i "http://<EC2_PUBLIC_IP>:8000/predictions/<PREDICTION_ID>"
    ```
 
-### 9.3. Verify actual persistence in S3 and PostgreSQL
+### 10.3. Verify actual persistence in S3 and PostgreSQL
 - **In Amazon S3:** open your bucket in the AWS Console and browse to `uploads/<IMAGE_ID>/` to verify the uploaded file is stored there.
 - **In RDS PostgreSQL (from EC2):**
   ```bash
@@ -327,7 +404,7 @@ Open in your browser:
 
 ---
 
-## 10. Step 7 — Monitoring and logs in Amazon CloudWatch
+## 11. Step 8 — Monitoring and logs in Amazon CloudWatch
 
 1. **Metrics in CloudWatch / AWS Console:**
    - Open **Amazon CloudWatch → Metrics → All metrics** (or each service's **Monitoring** tab):
@@ -341,11 +418,11 @@ Open in your browser:
 
 ---
 
-## 11. Step 8 — Evidence checklist for the PDF report and troubleshooting
+## 12. Step 9 — Evidence checklist for the PDF report and troubleshooting
 
 ### Deliverable checklist (per `practica_1.pdf`)
 - [ ] Group members and AWS account used *(without exposing credentials or keys)*.
-- [ ] AWS architecture diagram showing EC2, S3, RDS, VPC, and Security Groups (`sg-ec2-api`, `sg-rds-postgres`).
+- [ ] AWS architecture diagram showing EC2, S3, RDS, **custom VPC (`vpc-image-classifier`, `10.0.0.0/16`), public subnet (`subnet-public-1`), private subnets (`subnet-private-1/2`), Internet Gateway (`igw-image-classifier`), route tables (`rtb-public`, `rtb-private`)**, and Security Groups (`sg-ec2-api`, `sg-rds-postgres`).
 - [ ] Summary of EC2, S3, and RDS configuration (instance type, region, IAM role, ports, `image_classifier` database).
 - [ ] API URL (`http://<EC2_PUBLIC_IP>:8000`) and Swagger/OpenAPI URL (`/docs`).
 - [ ] Screenshots / outputs of: `GET /health`, `POST /predict-test`, `POST /images`, `POST /predict/{image_id}`, `GET /predictions`, and PostgreSQL `SELECT` queries + S3 object listing.
@@ -357,17 +434,19 @@ Open in your browser:
 
 | Symptom | Most likely cause | Solution |
 | :--- | :--- | :--- |
+| EC2 has no internet (`apt`/`pip` hang), SSH fails, or S3 is unreachable | Launched in a private subnet, missing `0.0.0.0/0 → igw-image-classifier` route in `rtb-public`, or missing public IP | Confirm EC2 is in `subnet-public-1` with a public IP, `igw-image-classifier` is attached to `vpc-image-classifier`, and `rtb-public` is associated with `subnet-public-1`. |
+| RDS endpoint fails to resolve from EC2 (`could not translate host name`) | **Enable DNS hostnames** or **Enable DNS resolution** is disabled on `vpc-image-classifier` | Under **VPC → Your VPCs → Actions → Edit VPC settings**, enable both flags and save. |
 | `GET /health` returns `{"status":"degraded","database":"error",...}` | `sg-rds-postgres` does not allow TCP `5432` from `sg-ec2-api`, `POSTGRES_*` / `DATABASE_URL` is wrong, or RDS is still creating | Wait until RDS is *Available*, verify the `5432` rule from `sg-ec2-api`, and test connectivity with `psql`. |
 | `GET /health` returns `"s3_bucket_configured": false` | The `S3_BUCKET` environment variable is missing in the process running Uvicorn | Set `S3_BUCKET` in your shell or `/etc/image-classifier.env` and restart `image-classifier`. |
 | `POST /images` or `POST /predict/{image_id}` returns `HTTP 502` (`Error accediendo a AWS/S3`) | EC2 has no IAM role attached (`LabInstanceProfile`), `AWS_REGION` does not match the bucket, or `S3_BUCKET` does not exist | Attach the instance profile under **EC2 → Actions → Security → Modify IAM role**, and verify `AWS_REGION` and the exact bucket name. |
 | `POST /images` or `/predict-test` returns `HTTP 400` | The file is empty, exceeds `MAX_UPLOAD_SIZE_MB` (`10` MB), lacks `Content-Type: image/*`, or is not a valid image | Send a valid JPEG/PNG image and include `;type=image/jpeg` or `;type=image/png` in `curl -F`. |
 | `POST /images` returns `HTTP 500` (`Error guardando metadatos en PostgreSQL`) | `init-db.sql` was not executed against `image_classifier` | Run `psql ... -f ~/aws-image-classifier-material/init-db.sql` (or set `CREATE_TABLES_ON_STARTUP=true` for the first run only). |
 | `http://<EC2_PUBLIC_IP>:8000` is unreachable from your PC | `sg-ec2-api` does not allow port `8000` from your IP, you used `https://` instead of `http://`, or Uvicorn is not listening on `0.0.0.0:8000` | Use `http://` (not `https://`), allow TCP `8000` in `sg-ec2-api`, and check `sudo systemctl status image-classifier`. |
-| `pip install` or inference hangs / exits with `Killed` | Out of RAM on `t3.micro` / `t2.micro` (1 GiB) | Use `t3.small` or add the 2 GB swap file shown in Step 4. |
+| `pip install` or inference hangs / exits with `Killed` | Out of RAM on `t3.micro` / `t2.micro` (1 GiB) | Use `t3.small` or add the 2 GB swap file shown in Step 5. |
 
 ---
 
-## 12. Step 9 — Resource management after grading (and link to Practice 3)
+## 13. Step 10 — Resource management after grading (and link to Practice 3)
 
 > **Course rule:** Keep all infrastructure running until Practice 1 is graded. Once evaluated, **stop** resources to avoid unnecessary charges, **without deleting** those needed for Practice 3:
 
@@ -375,8 +454,10 @@ Open in your browser:
    - **Amazon EC2:** under **Instances**, select `ec2-image-classifier` → **Instance state → Stop instance** *(keeps the disk, code, and configuration; note the public IP may change when started again)*.
    - **Amazon RDS:** under **Databases**, select `db-image-classifier` → **Actions → Stop** *(note that AWS automatically restarts stopped RDS instances after 7 days)*.
    - **Amazon S3:** you can keep the bucket (test images use only a few KB/MB) or empty it if you no longer need the images.
+   - **Custom VPC (`vpc-image-classifier`):** the VPC, subnets, route tables, and Internet Gateway incur **no hourly charges**; keep them until Practice 3 is finished. After both labs are graded, delete in order: EC2 and RDS → `db-subnet-group-private` → Security Groups (`sg-rds-postgres`, `sg-ec2-api`, `sg-lambda-clasificar`) → detach & delete `igw-image-classifier` → subnets & `vpc-image-classifier`.
 2. **What must be running if you use `EC2` mode in Practice 3:**
-   - Both `ec2-image-classifier` and `db-image-classifier` running in the **same VPC** where you attach the `Clasificar` Lambda.
+   - Both `ec2-image-classifier` and `db-image-classifier` running inside **`vpc-image-classifier`**.
+   - Attach the `Clasificar` Lambda to **`vpc-image-classifier`** using **`subnet-private-1` and `subnet-private-2`** *(no NAT Gateway required, as it only calls EC2's private IP)*.
    - The `image-classifier` service listening on `0.0.0.0:8000`.
    - In `sg-ec2-api`, a **Custom TCP `8000`** inbound rule whose Source is the `Clasificar` Lambda's Security Group (`sg-lambda-clasificar`).
-   - In the `Clasificar` Lambda, `API_BASE_URL = http://<EC2_PRIVATE_IP>:8000` and at least one `<IMAGE_ID>` already registered via `POST /images`.
+   - In the `Clasificar` Lambda, `API_BASE_URL = http://<EC2_PRIVATE_IP>:8000` (in the `10.0.1.x` range) and at least one `<IMAGE_ID>` already registered via `POST /images`.
